@@ -69,6 +69,10 @@ jobs:
           cat > app/src/main/python/boot.py <<'EOF'
           import os, shutil, sys, traceback, zipfile
 
+          # Android refuses to copy file security labels (extended attributes):
+          # copy file contents and times without them.
+          shutil._copyxattr = lambda *args, **kwargs: None
+
           def start(zip_path, files_dir):
               try:
                   root = os.path.join(files_dir, "sg")
