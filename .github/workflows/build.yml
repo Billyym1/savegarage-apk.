@@ -14,6 +14,14 @@ jobs:
         run: |
           mkdir -p app/src/main/java/uk/bilal/savegarage app/src/main/python app/src/main/assets
           git clone --depth 1 --branch v1.68.0-jb-ps5.2 https://github.com/chewlord76/save-garage-jb-ps5 sg
+          # Phone layout: keep warning boxes on screen and let them scroll on their own.
+          cat >> sg/ui/styles.css <<'EOF'
+          .toast.pb-toast { top: 12px !important; bottom: auto !important; }
+          .toast.pb-toast .pb-card { max-height: calc(100vh - 24px) !important; overflow-y: auto !important;
+              overscroll-behavior: contain !important; touch-action: pan-y !important; }
+          dialog[open] { overscroll-behavior: contain; max-height: calc(100vh - 24px); overflow-y: auto; }
+          .pb-raw pre { overscroll-behavior: contain; }
+          EOF
           (cd sg && zip -qr ../app/src/main/assets/sg.zip engine ui assets vendor LICENSE NOTICE)
 
           cat > settings.gradle <<'EOF'
@@ -50,11 +58,43 @@ jobs:
               }
           }
           EOF
+          mkdir -p app/src/main/res/drawable app/src/main/res/mipmap-anydpi-v26
+          cat > app/src/main/res/drawable/ic_bg.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" xmlns:aapt="http://schemas.android.com/aapt" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+            <path android:pathData="M0,0h108v108h-108z">
+              <aapt:attr name="android:fillColor">
+                <gradient android:type="linear" android:startX="54" android:startY="18" android:endX="54" android:endY="90">
+                  <item android:offset="0" android:color="#3A0CA3"/>
+                  <item android:offset="0.55" android:color="#F72585"/>
+                  <item android:offset="1" android:color="#FF9E00"/>
+                </gradient>
+              </aapt:attr>
+            </path>
+          </vector>
+          EOF
+          cat > app/src/main/res/drawable/ic_fg.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" xmlns:aapt="http://schemas.android.com/aapt" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+            <path android:fillColor="#FFD23F" android:pathData="M54,27 a17,17 0 1,1 -0.1,0 Z"/>
+            <path android:fillColor="#2A0A4A" android:pathData="M37,45 h34 v2 h-34 Z M37,39 h34 v1.4 h-34 Z"/>
+            <path android:fillColor="#2A0A4A" android:pathData="M27,52 L54,36 L81,52 L81,78 L27,78 Z"/>
+            <path android:fillColor="#FF2E93" android:pathData="M27,52 L54,36 L81,52 L81,56 L54,40 L27,56 Z"/>
+            <path android:fillColor="#12D6DF" android:pathData="M34,57 h40 v2 h-40 Z"/>
+            <path android:fillColor="#FFFFFF" android:pathData="M38,69 L42,69 L46,63 L62,63 L67,69 L72,70 L73,74 L35,74 L36,70 Z"/>
+            <path android:fillColor="#2A0A4A" android:pathData="M47,65 L53,65 L53,69 L44.5,69 Z M55,65 L61,65 L64,69 L55,69 Z"/>
+            <path android:fillColor="#12D6DF" android:pathData="M42,71 a3.5,3.5 0 1,0 0.1,0 Z M66,71 a3.5,3.5 0 1,0 0.1,0 Z"/>
+          </vector>
+          EOF
+          cat > app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml <<'EOF'
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+            <background android:drawable="@drawable/ic_bg"/>
+            <foreground android:drawable="@drawable/ic_fg"/>
+          </adaptive-icon>
+          EOF
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.INTERNET"/>
               <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
-              <application android:label="Save Garage" android:usesCleartextTraffic="true"
+              <application android:label="Save Garage" android:icon="@mipmap/ic_launcher" android:usesCleartextTraffic="true"
                   android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
                   <activity android:name=".MainActivity" android:exported="true"
                       android:configChanges="orientation|screenSize|keyboardHidden|uiMode">
@@ -67,7 +107,7 @@ jobs:
           </manifest>
           EOF
           cat > app/src/main/python/boot.py <<'EOF'
-          import os, shutil, sys, traceback, zipfile
+          import os, shutil, sys, threading, time, traceback, zipfile
 
           # Android refuses to copy file security labels (extended attributes):
           # copy file contents and times without them.
@@ -80,6 +120,7 @@ jobs:
                   with zipfile.ZipFile(zip_path) as z:
                       z.extractall(root)
                   os.environ["SAVEGARAGE_NETIFS"] = "1"
+                  os.environ["SAVEGARAGE_INPROC"] = "1"  # no child processes on a phone
                   os.environ["SAVEGARAGE_NO_BROWSER"] = "1"
                   os.environ["SAVEGARAGE_DATA"] = os.path.join(files_dir, "data")
                   os.environ["HOME"] = files_dir
@@ -87,10 +128,79 @@ jobs:
                       sys.path.insert(0, os.path.join(root, sub))
                   sys.argv = ["savegarage"]
                   import app
+                  try:
+                      track_upload()
+                  except Exception:
+                      pass  # no upload percentage; everything else still works
                   app.main()
                   return "Save Garage stopped"
               except BaseException:
                   return traceback.format_exc()
+
+          upload = {"sent": 0, "total": 0}
+
+          def track_upload():
+              import io, jbps5
+              send = jbps5._request
+
+              class Counted(io.BytesIO):
+                  def read(self, *args):
+                      chunk = super().read(*args)
+                      upload["sent"] = self.tell()
+                      return chunk
+
+              def request(method, url, body=None, headers=None, **kw):
+                  if "/api/jb/push" in url and body:
+                      upload.update(sent=0, total=len(body))
+                      body = Counted(body)
+                  return send(method, url, body=body, headers=headers, **kw)
+
+              jbps5._request = request
+
+          STEPS = {
+              "jb-open": ("Getting your save", ["jb_backing_up", "jb_pulling", "jb_opening", "jb_opened"]),
+              "patch": ("Saving your edits", ["patching", "encrypting", "importing", "ready_to_upload"]),
+              "jb-push": ("Sending to PS5", ["jb_packing", "jb_pushing", "jb_pushed"]),
+          }
+          WORDS = {"jb_backing_up": "backing up", "jb_pulling": "copying from PS5", "jb_opening": "opening",
+                   "patching": "applying changes", "encrypting": "encrypting", "importing": "finishing",
+                   "jb_packing": "packing", "jb_pushing": "uploading"}
+
+          def status():
+              engine = sys.modules.get("app")
+              job = getattr(engine, "JOB", None) if engine else None
+              if not job or job.get("kind") not in STEPS:
+                  return "idle|0|0|"
+              title, stages = STEPS[job["kind"]]
+              key = "%s|" % job.get("id")
+              if job.get("status") == "error":
+                  return "failed|%s0|%s did not finish. See the message on screen." % (key, title)
+              if job.get("status") == "done":
+                  done = "Sent to your PS5 and verified" if job["kind"] == "jb-push" else title + ": done"
+                  return "done|%s100|%s" % (key, done)
+              stage = job.get("stage")
+              step = stages.index(stage) if stage in stages else 0
+              percent = 100 * step // len(stages)
+              text = "%s: %s" % (title, WORDS.get(stage, "starting"))
+              if stage == "jb_pushing" and upload["total"]:
+                  part = 100 * upload["sent"] // upload["total"]
+                  if part < 100:
+                      percent, text = part, "Uploading to PS5: %d%%" % part
+                  else:
+                      percent, text = -1, "PS5 is writing and checking the save. Don't close the app"
+              seconds = int(time.time() - (job.get("stageSince") or time.time()))
+              return "running|%s%d|%s (%ds)" % (key, percent, text, seconds)
+
+          def report():
+              engine = sys.modules.get("app")
+              job = getattr(engine, "JOB", {}) if engine else {}
+              out = ["job=%s stage=%s" % (job.get("kind"), job.get("stage"))]
+              names = {t.ident: t.name for t in threading.enumerate()}
+              for ident, frame in sys._current_frames().items():
+                  if ident != threading.get_ident():
+                      out.append("--- " + names.get(ident, str(ident)))
+                      out.extend(l.rstrip() for l in traceback.format_stack(frame)[-6:])
+              return "\n".join(out)
           EOF
           cat > app/src/main/java/uk/bilal/savegarage/MainActivity.java <<'EOF'
           package uk.bilal.savegarage;
@@ -111,6 +221,40 @@ jobs:
               private static boolean started;
               private WebView web;
               private ValueCallback<Uri[]> picker;
+              private android.widget.LinearLayout panel;
+              private android.widget.TextView label;
+              private android.widget.ProgressBar bar;
+              private final android.os.Handler ticker = new android.os.Handler(android.os.Looper.getMainLooper());
+              private final java.util.concurrent.ExecutorService worker = java.util.concurrent.Executors.newSingleThreadExecutor();
+              private String finished = "";
+              private long finishedAt;
+
+              // Progress bar: ask the engine what it is doing twice a second.
+              private final Runnable tick = new Runnable() {
+                  @Override public void run() {
+                      worker.execute(() -> {
+                          if (Python.isStarted()) {
+                              String s = Python.getInstance().getModule("boot").callAttr("status").toString();
+                              ticker.post(() -> showStatus(s.split("\\|", 4)));
+                          }
+                          ticker.postDelayed(this, 500);
+                      });
+                  }
+              };
+
+              private void showStatus(String[] s) {
+                  if (s[0].equals("idle")) { panel.setVisibility(android.view.View.GONE); return; }
+                  if (!s[0].equals("running")) {
+                      String id = s[0] + s[1];
+                      if (!id.equals(finished)) { finished = id; finishedAt = System.currentTimeMillis(); }
+                      if (System.currentTimeMillis() - finishedAt > 10000) { panel.setVisibility(android.view.View.GONE); return; }
+                  }
+                  int percent = Integer.parseInt(s[2]);
+                  panel.setVisibility(android.view.View.VISIBLE);
+                  bar.setIndeterminate(percent < 0);
+                  if (percent >= 0) bar.setProgress(percent);
+                  label.setText(s[3]);
+              }
 
               @Override protected void onCreate(Bundle state) {
                   super.onCreate(state);
@@ -118,7 +262,18 @@ jobs:
                   web = new WebView(this);
                   web.getSettings().setJavaScriptEnabled(true);
                   web.getSettings().setDomStorageEnabled(true);
-                  web.setWebViewClient(new WebViewClient());
+                  getWindow().setStatusBarColor(0xFF0B0A0F);
+                  getWindow().setNavigationBarColor(0xFF0B0A0F);
+                  web.setBackgroundColor(0xFF0B0A0F);
+                  web.setWebViewClient(new WebViewClient() {
+                      // Links to other sites open in the phone's browser, not inside the app.
+                      @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                          if ("127.0.0.1".equals(r.getUrl().getHost())) return false;
+                          try { startActivity(new Intent(Intent.ACTION_VIEW, r.getUrl())); }
+                          catch (android.content.ActivityNotFoundException ignored) { }
+                          return true;
+                      }
+                  });
                   web.setWebChromeClient(new WebChromeClient() {
                       @Override public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams p) {
                           if (picker != null) picker.onReceiveValue(null);
@@ -127,8 +282,29 @@ jobs:
                           return true;
                       }
                   });
-                  setContentView(web);
-                  show("Starting Save Garage. The first start can take a minute.");
+                  android.widget.LinearLayout root = new android.widget.LinearLayout(this);
+                  root.setOrientation(android.widget.LinearLayout.VERTICAL);
+                  root.addView(web, new android.widget.LinearLayout.LayoutParams(-1, 0, 1f));
+                  panel = new android.widget.LinearLayout(this);
+                  panel.setOrientation(android.widget.LinearLayout.VERTICAL);
+                  panel.setBackgroundColor(0xFF1B1030);
+                  panel.setPadding(40, 24, 40, 32);
+                  panel.setVisibility(android.view.View.GONE);
+                  label = new android.widget.TextView(this);
+                  label.setTextColor(0xFFFFFFFF);
+                  label.setTextSize(15);
+                  bar = new android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+                  bar.setProgressTintList(android.content.res.ColorStateList.valueOf(0xFFF72585));
+                  bar.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(0xFFF72585));
+                  panel.addView(label);
+                  panel.addView(bar, new android.widget.LinearLayout.LayoutParams(-1, -2));
+                  root.addView(panel, new android.widget.LinearLayout.LayoutParams(-1, -2));
+                  setContentView(root);
+                  ticker.post(tick);
+                  web.loadDataWithBaseURL(null, "<body style='margin:0;height:100vh;display:flex;flex-direction:column;"
+                      + "align-items:center;justify-content:center;font-family:sans-serif;color:#fff;"
+                      + "background:linear-gradient(#3A0CA3,#F72585,#FF9E00)'><h1>Save Garage</h1><p>Starting up…</p></body>",
+                      "text/html", "utf-8", null);
                   if (!started) { started = true; runEngine(); }
                   waitForPage();
               }
@@ -179,8 +355,42 @@ jobs:
                   }
               }
 
+              // Volume down: copy what the engine is doing right now, for bug reports.
+              @Override public boolean onKeyDown(int code, android.view.KeyEvent event) {
+                  if (code != android.view.KeyEvent.KEYCODE_VOLUME_DOWN || !Python.isStarted()) return super.onKeyDown(code, event);
+                  if (event.getRepeatCount() == 0) new Thread(() -> {
+                      String text = Python.getInstance().getModule("boot").callAttr("report").toString();
+                      runOnUiThread(() -> {
+                          ((android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE))
+                              .setPrimaryClip(android.content.ClipData.newPlainText("report", text));
+                          new android.app.AlertDialog.Builder(this).setTitle("Copied")
+                              .setMessage(text).setPositiveButton("Close", null).show();
+                      });
+                  }).start();
+                  return true;
+              }
+
+              private long lastBack;
+
+              // Back: close what is open, then scroll to the top, then press again to leave.
               @Override public void onBackPressed() {
-                  if (web.canGoBack()) web.goBack(); else moveTaskToBack(true);
+                  String js = "(function(){"
+                      + "var d=Array.from(document.querySelectorAll('dialog[open]')).pop();if(d){d.close();return 1}"
+                      + "var t=document.querySelector('.toast.pb-toast.show');if(t){var b=Array.from(t.querySelectorAll('button'))"
+                      + ".find(function(x){return x.textContent.trim()==='Close'});if(b){b.click();return 1}}"
+                      + "var p=document.querySelector('#passed');if(p&&!p.hidden){p.hidden=true;return 1}"
+                      + "if(document.body.classList.contains('st-open')){document.dispatchEvent("
+                      + "new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));return 1}"
+                      + "if(window.scrollY>200){window.scrollTo({top:0,behavior:'smooth'});return 1}"
+                      + "return 0})()";
+                  web.evaluateJavascript(js, result -> {
+                      if ("1".equals(result)) return;
+                      if (web.canGoBack()) { web.goBack(); return; }
+                      long time = System.currentTimeMillis();
+                      if (time - lastBack < 2000) { moveTaskToBack(true); return; }
+                      lastBack = time;
+                      android.widget.Toast.makeText(this, "Press back again to leave", android.widget.Toast.LENGTH_SHORT).show();
+                  });
               }
           }
           EOF
