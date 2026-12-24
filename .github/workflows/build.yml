@@ -22,6 +22,79 @@ jobs:
           dialog[open] { overscroll-behavior: contain; max-height: calc(100vh - 24px); overflow-y: auto; }
           .pb-raw pre { overscroll-behavior: contain; }
           EOF
+          # Phone layout: the header scrolls away, and the save panel is small and can be folded.
+          cat >> sg/ui/styles.css <<'EOF'
+          #mast { position: static !important; }
+          #pending { flex-direction: column !important; align-items: stretch !important; max-height: 45vh !important; overflow-y: auto !important; overscroll-behavior: contain;
+              padding: 18px 12px 10px !important; }
+          #pending::before { content: ""; position: absolute; top: 6px; left: 50%; width: 44px; height: 5px;
+              margin-left: -22px; border-radius: 3px; background: #8f86a8; }
+          #pending .sum { cursor: pointer; margin: 0 !important; }
+          #pending .sum > span:first-child { font-size: 17px !important; line-height: 1.25 !important; }
+          #pending .sum small { display: none !important; }
+          #pending .row { display: flex !important; flex-direction: row !important; flex-wrap: wrap; gap: 8px !important;
+              margin-top: 8px !important; }
+          #pending .row .btn { flex: 1 1 130px !important; width: auto !important; min-height: 44px !important;
+              padding: 6px 10px !important; margin: 0 !important; font-size: 14px !important; }
+          #pending.mini > :not(.sum), #pending.mini .sum > :not(#pending-title) { display: none !important; }
+          EOF
+          cat >> sg/ui/app.js <<'EOF'
+
+          ;(() => {  // fold the save panel: tap its title, or swipe it down and up
+            const panel = document.querySelector('#pending');
+            if (!panel) return;
+            let y = 0;
+            panel.addEventListener('click', e => { if (e.target.closest('.sum')) panel.classList.toggle('mini'); });
+            panel.addEventListener('touchstart', e => { y = e.touches[0].clientY; }, {passive: true});
+            panel.addEventListener('touchend', e => {
+              const d = e.changedTouches[0].clientY - y;
+              if (d > 40 && panel.scrollTop <= 0) panel.classList.add('mini');
+              if (d < -40) panel.classList.remove('mini');
+            }, {passive: true});
+          })();
+          EOF
+          # A phone is slower than a PC: wait two minutes, not 30 seconds, before "slow answer".
+          sed -i 's/AbortSignal\.timeout(30000)/AbortSignal.timeout(120000)/g; s/on this computer/on this phone/g' sg/ui/app.js
+          # Phones answer more slowly than PCs: wait two minutes, not thirty seconds.
+          sed -i 's/AbortSignal\.timeout(30000)/AbortSignal.timeout(120000)/g' sg/ui/app.js
+          sed -i 's/on this computer/on this phone/g' sg/ui/app.js
+          # Export: hand the file to Android, because a WebView ignores blob downloads.
+          sed -i "s/      const response = await fetch('\/api\/local-file?/      if (action === 'local-export' \&\& window.SG) { window.SG.exportFile(st.selectionId, current.inner); return; }\n&/" sg/ui/app.js
+          grep -q 'window.SG.exportFile' sg/ui/app.js
+          grep -q 'AbortSignal.timeout(120000)' sg/ui/app.js
+          cat >> sg/ui/app.js <<'EOF'
+
+          // Phone app: the save panel folds away by tapping its title or swiping it down.
+          (() => {
+            const panel = document.getElementById('pending');
+            if (!panel) return;
+            let y = null;
+            const fold = on => panel.classList.toggle('sg-mini', on);
+            panel.addEventListener('click', e => { if (e.target.closest('.sum, .sg-grip') && !e.target.closest('button, a, input')) fold(!panel.classList.contains('sg-mini')); });
+            panel.addEventListener('touchstart', e => { y = e.touches[0].clientY; }, {passive: true});
+            panel.addEventListener('touchend', e => {
+              if (y === null) return;
+              const moved = e.changedTouches[0].clientY - y; y = null;
+              if (Math.abs(moved) > 40 && panel.scrollTop === 0) fold(moved > 0);
+            }, {passive: true});
+          })();
+          EOF
+          cat >> sg/ui/styles.css <<'EOF'
+          /* Phone app: the header scrolls away instead of covering the screen. */
+          #mast { position: relative !important; top: auto !important; }
+          #pending { flex-direction: column !important; align-items: stretch !important; max-height: 45vh !important; overflow-y: auto !important; overscroll-behavior: contain;
+              padding-top: 4px !important; padding-bottom: 8px !important; }
+          #pending::before { content: ""; position: static !important; box-shadow: none !important; display: block; width: 44px; height: 4px; margin: 2px auto 6px;
+              border-radius: 2px; background: #888; }
+          #pending .sum small { display: none !important; }
+          #pending #pending-title { font-size: 18px !important; line-height: 1.2 !important; }
+          #pending .row { display: flex !important; flex-direction: row !important; flex-wrap: nowrap !important; gap: 8px !important; }
+          #pending .row > * { flex: 1 1 0 !important; min-width: 0 !important; width: auto !important;
+              min-height: 44px !important; padding: 6px 8px !important; font-size: 14px !important; }
+          #pending.sg-mini > :not(.sum) { display: none !important; }
+          #pending.sg-mini .sum > :not(#pending-title) { display: none !important; }
+          #pending.sg-mini #pending-title::after { content: "  \25B2"; font-size: 12px; }
+          EOF
           (cd sg && zip -qr ../app/src/main/assets/sg.zip engine ui assets vendor LICENSE NOTICE)
 
           cat > settings.gradle <<'EOF'
@@ -46,8 +119,8 @@ jobs:
                   applicationId 'uk.bilal.savegarage'
                   minSdk 26
                   targetSdk 34
-                  versionCode 1
-                  versionName '1.0'
+                  versionCode 2
+                  versionName '2.0'
                   ndk { abiFilters 'arm64-v8a' }
               }
           }
@@ -237,7 +310,7 @@ jobs:
                               String s = Python.getInstance().getModule("boot").callAttr("status").toString();
                               ticker.post(() -> showStatus(s.split("\\|", 4)));
                           }
-                          ticker.postDelayed(this, 500);
+                          ticker.postDelayed(this, 1000);
                       });
                   }
               };
@@ -262,6 +335,11 @@ jobs:
                   web = new WebView(this);
                   web.getSettings().setJavaScriptEnabled(true);
                   web.getSettings().setDomStorageEnabled(true);
+                  web.addJavascriptInterface(new Object() {
+                      @android.webkit.JavascriptInterface public void exportFile(String selection, String name) {
+                          new Thread(() -> saveToDownloads(selection, name)).start();
+                      }
+                  }, "SG");
                   getWindow().setStatusBarColor(0xFF0B0A0F);
                   getWindow().setNavigationBarColor(0xFF0B0A0F);
                   web.setBackgroundColor(0xFF0B0A0F);
@@ -307,6 +385,43 @@ jobs:
                       "text/html", "utf-8", null);
                   if (!started) { started = true; runEngine(); }
                   waitForPage();
+              }
+
+              // Save the edited file into the phone's Downloads folder.
+              private void saveToDownloads(String selection, String name) {
+                  String message;
+                  try {
+                      HttpURLConnection c = (HttpURLConnection) new URL(URL_UI + "/api/local-file?selectionId="
+                          + URLEncoder.encode(selection, "UTF-8")).openConnection();
+                      c.setConnectTimeout(10000);
+                      c.setReadTimeout(120000);
+                      if (c.getResponseCode() != 200) throw new IOException("the program answered " + c.getResponseCode());
+                      String file = name.replaceAll("[^A-Za-z0-9._-]", "_");
+                      try (InputStream in = c.getInputStream()) {
+                          if (android.os.Build.VERSION.SDK_INT >= 29) {
+                              android.content.ContentValues v = new android.content.ContentValues();
+                              v.put("_display_name", file);
+                              v.put("mime_type", "application/octet-stream");
+                              v.put("relative_path", "Download/SaveGarage");
+                              Uri uri = getContentResolver().insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                              try (OutputStream out = getContentResolver().openOutputStream(uri)) { copy(in, out); }
+                              message = "Saved to Downloads/SaveGarage/" + file;
+                          } else {
+                              File target = new File(getExternalFilesDir(null), file);
+                              try (OutputStream out = new FileOutputStream(target)) { copy(in, out); }
+                              message = "Saved to " + target.getPath();
+                          }
+                      }
+                  } catch (Exception e) {
+                      message = "Export failed: " + e.getMessage();
+                  }
+                  String text = message;
+                  runOnUiThread(() -> android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_LONG).show());
+              }
+
+              private static void copy(InputStream in, OutputStream out) throws IOException {
+                  byte[] buf = new byte[65536];
+                  for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
               }
 
               private void show(String text) {
